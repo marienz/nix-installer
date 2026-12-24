@@ -227,11 +227,10 @@ impl BuiltinPlanner {
     pub fn try_default() -> Result<Self, PlannerError> {
         use target_lexicon::{Architecture, OperatingSystem};
         match (Architecture::host(), OperatingSystem::host()) {
-            (Architecture::X86_64, OperatingSystem::Linux) => Self::detect_linux_distro(),
-            (Architecture::X86_32(_), OperatingSystem::Linux) => {
-                Ok(Self::Linux(linux::Linux::try_default()?))
+            (Architecture::X86_64 | Architecture::Aarch64(_), OperatingSystem::Linux) => {
+                Self::detect_linux_distro()
             },
-            (Architecture::Aarch64(_), OperatingSystem::Linux) => {
+            (Architecture::X86_32(_), OperatingSystem::Linux) => {
                 Ok(Self::Linux(linux::Linux::try_default()?))
             },
             (Architecture::X86_64, OperatingSystem::MacOSX(_))
