@@ -113,7 +113,7 @@ impl InstallPlan {
             Planned actions:\n\
             {actions}\n\
         ",
-            planner = planner.typetag_name(),
+            planner = planner.display_name(),
             maybe_default_setting_note = if plan_settings.is_empty() {
                 String::from(" (with default settings)")
             } else {
@@ -233,7 +233,7 @@ impl InstallPlan {
             Planned actions:\n\
             {actions}\n\
         ",
-            planner = planner.typetag_name(),
+            planner = planner.display_name(),
             maybe_default_setting_note = if plan_settings.is_empty() {
                 String::from(" (with default settings)")
             } else {

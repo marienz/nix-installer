@@ -200,6 +200,11 @@ pub trait Planner: std::fmt::Debug + Send + Sync + dyn_clone::DynClone {
     fn pre_install_check(&self) -> Result<(), PlannerError> {
         Ok(())
     }
+
+    /// Human-facing planner label shown in plan summaries (serialization still uses `typetag_name`).
+    fn display_name(&self) -> &'static str {
+        self.typetag_name()
+    }
 }
 
 dyn_clone::clone_trait_object!(Planner);
@@ -212,7 +217,8 @@ pub enum BuiltinPlanner {
     /// A planner for traditional, mutable Linux systems like Debian, RHEL, or Arch
     Linux(linux::Linux),
     #[cfg_attr(not(target_os = "linux"), clap(hide = true))]
-    /// A planner for the Valve Steam Deck running SteamOS
+    #[cfg_attr(feature = "cli", clap(alias = "steamos"))]
+    /// A planner for Valve SteamOS devices (Steam Deck, Steam Frame, etc.)
     SteamDeck(steam_deck::SteamDeck),
     #[cfg_attr(not(target_os = "linux"), clap(hide = true))]
     /// A planner suitable for immutable systems using ostree, such as Fedora Silverblue

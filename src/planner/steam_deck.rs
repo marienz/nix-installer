@@ -248,7 +248,7 @@ fn steamos_shell_profile_locations(has_bashrc_d: bool) -> ShellProfileLocations 
     shell_profile_locations
 }
 
-/// A planner for the Valve Steam Deck running SteamOS
+/// A planner for Valve SteamOS devices (Steam Deck, Steam Frame, etc.)
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Parser))]
 pub struct SteamDeck {
@@ -268,6 +268,10 @@ pub struct SteamDeck {
 
 #[typetag::serde(name = "steam-deck")]
 impl Planner for SteamDeck {
+    fn display_name(&self) -> &'static str {
+        "steam-deck (SteamOS)"
+    }
+
     fn try_default() -> Result<Self, PlannerError> {
         Ok(Self {
             persistence: PathBuf::from(STEAMOS_OFFLOAD_NIX_DIR),
@@ -721,5 +725,12 @@ mod tests {
         json["persistence"] = serde_json::Value::String("/home/nix".to_string());
         let legacy: SteamDeck = serde_json::from_value(json).unwrap();
         assert_eq!(legacy.persistence, PathBuf::from("/home/nix"));
+    }
+
+    #[test]
+    fn steam_deck_display_name_preserves_typetag() {
+        let planner = SteamDeck::try_default().unwrap();
+        assert_eq!(planner.typetag_name(), "steam-deck");
+        assert_eq!(planner.display_name(), "steam-deck (SteamOS)");
     }
 }
