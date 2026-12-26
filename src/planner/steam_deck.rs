@@ -182,6 +182,35 @@ fn nix_mount_unit(persistence: &Path) -> String {
     )
 }
 
+fn atomic_update_keep_list(requires_nix_bind_mount: bool) -> String {
+    let mut entries = vec![
+        "/etc/fish/conf.d/nix.fish",
+        "/etc/nix/**",
+        "/etc/profile.d/nix.sh",
+        "/etc/systemd/system/ensure-symlinked-units-resolve.service",
+        "/etc/systemd/system/nix-daemon.service",
+        "/etc/systemd/system/nix-daemon.socket",
+        "/etc/systemd/system/sockets.target.wants/nix-daemon.socket",
+        "/etc/systemd/system/sysinit.target.wants/ensure-symlinked-units-resolve.service",
+        "/etc/tmpfiles.d/nix-daemon.conf",
+    ];
+
+    if requires_nix_bind_mount {
+        entries.extend([
+            "/etc/systemd/system/local-fs.target.wants/nix.mount",
+            "/etc/systemd/system/nix-daemon.service.requires/nix.mount",
+            "/etc/systemd/system/nix-daemon.socket.requires/nix.mount",
+            "/etc/systemd/system/nix-directory.service",
+            "/etc/systemd/system/nix.mount",
+        ]);
+    }
+
+    entries.sort_unstable();
+    let mut buf = entries.join("\n");
+    buf.push('\n');
+    buf
+}
+
 /// A planner for the Valve Steam Deck running SteamOS
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Parser))]
@@ -278,19 +307,12 @@ impl Planner for SteamDeck {
         }
 
         if Path::new("/etc/atomic-update.conf.d").exists() {
-            let create_atomic_update_buf = "\
-                /etc/fish/conf.d/nix.fish\n\
-                /etc/nix/**\n\
-                /etc/profile.d/nix.sh\n\
-                /etc/systemd/system/nix-daemon.socket\n\
-                /etc/tmpfiles.d/nix-daemon.conf\n\
-            ";
             let create_atomic_update_unit = CreateFile::plan(
                 "/etc/atomic-update.conf.d/nix-installer.conf",
                 None,
                 None,
                 0o0644,
-                create_atomic_update_buf.to_string(),
+                atomic_update_keep_list(requires_nix_bind_mount),
                 false,
             )
             .map_err(PlannerError::Action)?;
@@ -517,6 +539,51 @@ mod tests {
         assert!(unit.contains("Where=/nix\n"));
         assert!(unit.contains("WantedBy=local-fs.target\n"));
         assert!(!unit.contains("PropagatesStopTo=nix-directory.service"));
+    }
+
+    #[test]
+    fn atomic_update_keep_list_includes_bind_mount_units() {
+        let keep_list = atomic_update_keep_list(true);
+        for expected in [
+            "/etc/nix/**",
+            "/etc/profile.d/nix.sh",
+            "/etc/systemd/system/ensure-symlinked-units-resolve.service",
+            "/etc/systemd/system/sysinit.target.wants/ensure-symlinked-units-resolve.service",
+            "/etc/systemd/system/nix-daemon.service",
+            "/etc/systemd/system/nix-daemon.socket",
+            "/etc/systemd/system/sockets.target.wants/nix-daemon.socket",
+            "/etc/systemd/system/nix-directory.service",
+            "/etc/systemd/system/nix.mount",
+            "/etc/systemd/system/local-fs.target.wants/nix.mount",
+            "/etc/systemd/system/nix-daemon.service.requires/nix.mount",
+            "/etc/systemd/system/nix-daemon.socket.requires/nix.mount",
+            "/etc/tmpfiles.d/nix-daemon.conf",
+        ] {
+            assert!(
+                keep_list.lines().any(|line| line == expected),
+                "missing expected keep-list entry: {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_update_keep_list_omits_bind_mount_units_when_unused() {
+        let keep_list = atomic_update_keep_list(false);
+        assert!(
+            !keep_list
+                .lines()
+                .any(|line| line == "/etc/systemd/system/nix.mount")
+        );
+        assert!(
+            !keep_list
+                .lines()
+                .any(|line| line == "/etc/systemd/system/nix-directory.service")
+        );
+        assert!(
+            keep_list
+                .lines()
+                .any(|line| line == "/etc/systemd/system/nix-daemon.service")
+        );
     }
 
     #[cfg(feature = "cli")]
