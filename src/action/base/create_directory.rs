@@ -26,6 +26,8 @@ pub struct CreateDirectory {
     pub(crate) mode: Option<u32>,
     pub(crate) is_mountpoint: bool,
     pub(crate) force_prune_on_revert: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) existed_before_install: bool,
 }
 
 impl CreateDirectory {
@@ -42,8 +44,9 @@ impl CreateDirectory {
         let group = group.into();
         let mode = mode.into();
         let mut is_mountpoint = false;
+        let existed_before_install = path.exists();
 
-        let action_state = if path.exists() {
+        let action_state = if existed_before_install {
             let metadata = std::fs::metadata(&path)
                 .map_err(|e| ActionErrorKind::GettingMetadata(path.clone(), e))
                 .map_err(Self::error)?;
@@ -91,12 +94,21 @@ impl CreateDirectory {
 
             // Is it a mountpoint?
             is_mountpoint = path_is_mountpoint(&path).map_err(Self::error)?;
-            tracing::debug!(
-                is_mountpoint,
-                "Creating directory `{}` already complete",
-                path.display(),
-            );
-            ActionState::Completed
+            if force_prune_on_revert {
+                tracing::debug!(
+                    is_mountpoint,
+                    "Directory `{}` already exists; deferring completion until execute so revert only prunes if install reaches this step",
+                    path.display(),
+                );
+                ActionState::Uncompleted
+            } else {
+                tracing::debug!(
+                    is_mountpoint,
+                    "Creating directory `{}` already complete, skipping",
+                    path.display(),
+                );
+                ActionState::Skipped
+            }
         } else {
             ActionState::Uncompleted
         };
@@ -109,6 +121,7 @@ impl CreateDirectory {
                 mode,
                 is_mountpoint,
                 force_prune_on_revert,
+                existed_before_install,
             },
             state: action_state,
         })
@@ -138,7 +151,11 @@ impl Action for CreateDirectory {
     }
 
     fn execute_description(&self) -> Vec<ActionDescription> {
-        vec![ActionDescription::new(self.tracing_synopsis(), vec![])]
+        if self.existed_before_install {
+            vec![]
+        } else {
+            vec![ActionDescription::new(self.tracing_synopsis(), vec![])]
+        }
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -148,12 +165,13 @@ impl Action for CreateDirectory {
             user,
             group,
             mode,
-            is_mountpoint, // If `is_mountpoint = true` the `ActionState` should be completed.
+            is_mountpoint,
             force_prune_on_revert: _,
+            existed_before_install,
         } = self;
 
-        if *is_mountpoint {
-            // A `/nix` mount exists, we don't need to do anything.
+        if *is_mountpoint || (*existed_before_install && path.exists()) {
+            // The directory or mountpoint already exists; nothing to create.
             return Ok(());
         }
 
@@ -206,6 +224,7 @@ impl Action for CreateDirectory {
             mode: _,
             is_mountpoint,
             force_prune_on_revert,
+            existed_before_install: _,
         } = &self;
         match (is_mountpoint, force_prune_on_revert) {
             (true, true) => vec![ActionDescription::new(
@@ -237,6 +256,7 @@ impl Action for CreateDirectory {
             mode: _,
             is_mountpoint,
             force_prune_on_revert,
+            existed_before_install: _,
         } = self;
 
         let contents = path
@@ -395,6 +415,178 @@ mod test {
 
         assert!(test_dir.exists(), "Folder should not have been deleted");
         assert!(stub_file.exists(), "Folder should not have been deleted");
+
+        Ok(())
+    }
+
+    #[test]
+    fn preexisting_empty_directory_not_deleted_on_revert_without_execute() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let test_dir = temp_dir
+            .path()
+            .join("preexisting_empty_directory_not_deleted_on_revert_without_execute");
+        std::fs::create_dir(&test_dir)?;
+
+        let mut action = CreateDirectory::plan(test_dir.clone(), None, None, None, false)?;
+
+        assert_eq!(action.state, ActionState::Skipped);
+        assert!(action.describe_execute().is_empty());
+        assert!(action.describe_revert().is_empty());
+
+        action.try_revert()?;
+
+        assert!(
+            test_dir.exists(),
+            "Pre-existing empty directory should not be deleted on revert without execute"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn preexisting_empty_directory_not_deleted_on_execute_then_revert() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let test_dir = temp_dir
+            .path()
+            .join("preexisting_empty_directory_not_deleted_on_execute_then_revert");
+        std::fs::create_dir(&test_dir)?;
+
+        let mut action = CreateDirectory::plan(test_dir.clone(), None, None, None, false)?;
+
+        let boxed = action.clone().boxed();
+        assert!(boxed.describe_execute().is_empty());
+        assert!(boxed.describe_revert().is_empty());
+
+        action.try_execute()?;
+
+        assert_eq!(action.state, ActionState::Skipped);
+        assert!(action.describe_revert().is_empty());
+
+        action.try_revert()?;
+
+        assert!(
+            test_dir.exists(),
+            "Pre-existing empty directory should not be deleted on execute then revert"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn preexisting_directory_with_force_prune_only_reverts_after_execute() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let test_dir = temp_dir
+            .path()
+            .join("preexisting_directory_with_force_prune_only_reverts_after_execute");
+        std::fs::create_dir(&test_dir)?;
+        let stub_file = test_dir.join("stub");
+        std::fs::write(&stub_file, "More content")?;
+
+        let mut action = CreateDirectory::plan(test_dir.clone(), None, None, None, true)?;
+
+        assert_eq!(action.state, ActionState::Uncompleted);
+        assert!(action.describe_execute().is_empty());
+        assert!(action.describe_revert().is_empty());
+
+        action.try_revert()?;
+        assert!(
+            test_dir.exists(),
+            "Pre-existing directory should not be deleted before execute"
+        );
+        assert!(
+            stub_file.exists(),
+            "Contents should not be deleted before execute"
+        );
+
+        action.try_execute()?;
+        assert_eq!(action.state, ActionState::Completed);
+        assert!(test_dir.exists());
+        assert!(stub_file.exists());
+        assert!(!action.describe_revert().is_empty());
+
+        action.try_revert()?;
+        assert!(
+            !test_dir.exists(),
+            "Pre-existing directory with force_prune_on_revert should be deleted after execute + revert"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn preexisting_mountpoint_with_force_prune_cleans_contents_only_after_execute()
+    -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let test_dir = temp_dir
+            .path()
+            .join("preexisting_mountpoint_with_force_prune_cleans_contents_only_after_execute");
+        std::fs::create_dir(&test_dir)?;
+        let stub_file = test_dir.join("stub");
+        std::fs::write(&stub_file, "More content")?;
+        let nested_dir = test_dir.join("nested");
+        std::fs::create_dir(&nested_dir)?;
+        let nested_file = nested_dir.join("file");
+        std::fs::write(&nested_file, "Nested content")?;
+
+        let mut action = StatefulAction::uncompleted(CreateDirectory {
+            path: test_dir.clone(),
+            user: None,
+            group: None,
+            mode: None,
+            is_mountpoint: true,
+            force_prune_on_revert: true,
+            existed_before_install: true,
+        });
+
+        assert!(action.describe_execute().is_empty());
+        assert!(action.describe_revert().is_empty());
+
+        action.try_revert()?;
+        assert!(stub_file.exists());
+        assert!(nested_dir.exists());
+        assert!(nested_file.exists());
+
+        action.try_execute()?;
+        assert_eq!(action.state, ActionState::Completed);
+        assert!(stub_file.exists());
+        assert!(nested_dir.exists());
+        assert!(nested_file.exists());
+        assert!(!action.describe_revert().is_empty());
+
+        action.try_revert()?;
+        assert!(
+            test_dir.exists(),
+            "Mountpoint directory itself should be preserved"
+        );
+        assert!(
+            !stub_file.exists(),
+            "Mountpoint file contents should be cleaned"
+        );
+        assert!(
+            !nested_dir.exists(),
+            "Mountpoint nested directory contents should be cleaned"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn deserializes_legacy_receipt_without_existed_before_install() -> eyre::Result<()> {
+        let json = r#"{
+            "action": {
+                "action_name": "create_directory",
+                "path": "/etc/tmpfiles.d",
+                "user": null,
+                "group": null,
+                "mode": 493,
+                "is_mountpoint": false,
+                "force_prune_on_revert": false
+            },
+            "state": "Completed"
+        }"#;
+
+        let action: StatefulAction<CreateDirectory> = serde_json::from_str(json)?;
+        assert!(!action.inner().existed_before_install);
 
         Ok(())
     }

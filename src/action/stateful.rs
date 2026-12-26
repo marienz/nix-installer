@@ -142,17 +142,21 @@ where
     }
     /// A description of what this action would do during execution
     pub fn describe_execute(&self) -> Vec<ActionDescription> {
-        if self.state == ActionState::Completed {
-            return vec![];
+        match self.state {
+            ActionState::Completed | ActionState::Skipped => {
+                vec![]
+            },
+            _ => self.action.execute_description(),
         }
-        self.action.execute_description()
     }
     /// A description of what this action would do during revert
     pub fn describe_revert(&self) -> Vec<ActionDescription> {
-        if self.state == ActionState::Uncompleted {
-            return vec![];
+        match self.state {
+            ActionState::Uncompleted | ActionState::Skipped => {
+                vec![]
+            },
+            _ => self.action.revert_description(),
         }
-        self.action.revert_description()
     }
     /// Perform any execution steps
     ///

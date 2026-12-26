@@ -417,6 +417,7 @@ mod tests {
                 mode: None,
                 is_mountpoint: false,
                 force_prune_on_revert: false,
+                existed_before_install: true,
             }),
             create_or_merge_standard_nix_config: Some(
                 CreateOrMergeNixConfig::plan(
@@ -492,6 +493,7 @@ mod tests {
                 mode: None,
                 is_mountpoint: false,
                 force_prune_on_revert: false,
+                existed_before_install: true,
             }),
             create_or_merge_standard_nix_config: Some(
                 CreateOrMergeNixConfig::plan(
