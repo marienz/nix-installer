@@ -21,10 +21,14 @@ pub struct RevertCleanSteamosNixOffload;
 impl RevertCleanSteamosNixOffload {
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn plan() -> Result<StatefulAction<Self>, ActionError> {
-        if Path::new(OFFLOAD_PATH).exists() {
-            Ok(StatefulAction::uncompleted(RevertCleanSteamosNixOffload))
+        Ok(Self::plan_for_path(Path::new(OFFLOAD_PATH)))
+    }
+
+    fn plan_for_path(path: &Path) -> StatefulAction<Self> {
+        if path.exists() {
+            StatefulAction::uncompleted(RevertCleanSteamosNixOffload)
         } else {
-            Ok(StatefulAction::completed(RevertCleanSteamosNixOffload))
+            StatefulAction::skipped(RevertCleanSteamosNixOffload)
         }
     }
 }
@@ -71,6 +75,51 @@ impl Action for RevertCleanSteamosNixOffload {
             crate::util::remove_dir_all(&path, OnMissing::Error)
                 .map_err(|e| Self::error(ActionErrorKind::Remove(path, e)))?;
         }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::action::ActionState;
+
+    #[test]
+    fn skips_when_offload_path_does_not_exist() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let missing_path = temp_dir.path().join("offload/nix");
+
+        let mut action = RevertCleanSteamosNixOffload::plan_for_path(&missing_path);
+
+        assert_eq!(action.state, ActionState::Skipped);
+        assert!(action.describe_execute().is_empty());
+        assert!(action.describe_revert().is_empty());
+
+        action.try_execute()?;
+
+        assert_eq!(action.state, ActionState::Skipped);
+        assert!(action.describe_revert().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn uncompleted_until_execute_when_offload_path_exists() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let existing_path = temp_dir.path().join("nix");
+        std::fs::create_dir(&existing_path)?;
+
+        let mut action = RevertCleanSteamosNixOffload::plan_for_path(&existing_path);
+
+        assert_eq!(action.state, ActionState::Uncompleted);
+        assert!(action.describe_execute().is_empty());
+        assert!(action.describe_revert().is_empty());
+
+        action.try_execute()?;
+
+        assert_eq!(action.state, ActionState::Completed);
+        assert!(!action.describe_revert().is_empty());
 
         Ok(())
     }
