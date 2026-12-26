@@ -343,6 +343,9 @@ impl Planner for SteamDeck {
             ConfigureNix::plan(shell_profile_locations, &self.settings)
                 .map_err(PlannerError::Action)?
                 .boxed(),
+            CreateDirectory::plan("/etc/tmpfiles.d", None, None, 0o0755, false)
+                .map_err(PlannerError::Action)?
+                .boxed(),
             // Init is required for the steam-deck archetype to make the `/nix` mount
             ConfigureUpstreamInitService::plan(InitSystem::Systemd, true)
                 .map_err(PlannerError::Action)?
