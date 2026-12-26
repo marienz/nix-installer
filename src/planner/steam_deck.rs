@@ -182,7 +182,7 @@ fn nix_mount_unit(persistence: &Path) -> String {
     )
 }
 
-fn atomic_update_keep_list(requires_nix_bind_mount: bool) -> String {
+fn atomic_update_keep_list(requires_nix_bind_mount: bool, has_bashrc_d: bool) -> String {
     let mut entries = vec![
         "/etc/fish/conf.d/nix.fish",
         "/etc/nix/**",
@@ -194,6 +194,10 @@ fn atomic_update_keep_list(requires_nix_bind_mount: bool) -> String {
         "/etc/systemd/system/sysinit.target.wants/ensure-symlinked-units-resolve.service",
         "/etc/tmpfiles.d/nix-daemon.conf",
     ];
+
+    if has_bashrc_d {
+        entries.push("/etc/bashrc.d/nix.sh");
+    }
 
     if requires_nix_bind_mount {
         entries.extend([
@@ -209,6 +213,36 @@ fn atomic_update_keep_list(requires_nix_bind_mount: bool) -> String {
     let mut buf = entries.join("\n");
     buf.push('\n');
     buf
+}
+
+fn steamos_shell_profile_locations(has_bashrc_d: bool) -> ShellProfileLocations {
+    // We need to remove this path since it's part of the read-only install.
+    let mut shell_profile_locations = ShellProfileLocations::default();
+    if let Some(index) = shell_profile_locations
+        .fish
+        .vendor_confd_prefixes
+        .iter()
+        .position(|v| v == Path::new("/usr/share/fish/"))
+    {
+        shell_profile_locations
+            .fish
+            .vendor_confd_prefixes
+            .remove(index);
+    }
+
+    if has_bashrc_d {
+        // Prefer a drop-in under /etc/bashrc.d/ over modifying /etc/bash.bashrc so
+        // interactive non-login shells survive SteamOS atomic updates without
+        // masking upstream changes to /etc/bash.bashrc.
+        shell_profile_locations
+            .bash
+            .retain(|p| p != Path::new("/etc/bashrc") && p != Path::new("/etc/bash.bashrc"));
+        shell_profile_locations
+            .bash
+            .push("/etc/bashrc.d/nix.sh".into());
+    }
+
+    shell_profile_locations
 }
 
 /// A planner for the Valve Steam Deck running SteamOS
@@ -241,6 +275,7 @@ impl Planner for SteamDeck {
     fn plan(&self) -> Result<Vec<StatefulAction<Box<dyn Action>>>, PlannerError> {
         // Starting in roughly build ID `20230522.1000`, the Steam Deck has a `/home/.steamos/offload/nix` directory and `nix.mount` unit we can use instead of creating a mountpoint.
         let requires_nix_bind_mount = detect_requires_bind_mount()?;
+        let has_bashrc_d = Path::new("/etc/bashrc.d").is_dir();
 
         let mut actions = vec![
             // Primarily for uninstall
@@ -312,7 +347,7 @@ impl Planner for SteamDeck {
                 None,
                 None,
                 0o0644,
-                atomic_update_keep_list(requires_nix_bind_mount),
+                atomic_update_keep_list(requires_nix_bind_mount, has_bashrc_d),
                 false,
             )
             .map_err(PlannerError::Action)?;
@@ -347,19 +382,7 @@ impl Planner for SteamDeck {
         .map_err(PlannerError::Action)?;
         actions.push(ensure_symlinked_units_resolve_unit.boxed());
 
-        // We need to remove this path since it's part of the read-only install.
-        let mut shell_profile_locations = ShellProfileLocations::default();
-        if let Some(index) = shell_profile_locations
-            .fish
-            .vendor_confd_prefixes
-            .iter()
-            .position(|v| v == Path::new("/usr/share/fish/"))
-        {
-            shell_profile_locations
-                .fish
-                .vendor_confd_prefixes
-                .remove(index);
-        }
+        let shell_profile_locations = steamos_shell_profile_locations(has_bashrc_d);
 
         if requires_nix_bind_mount {
             actions.push(
@@ -542,9 +565,10 @@ mod tests {
     }
 
     #[test]
-    fn atomic_update_keep_list_includes_bind_mount_units() {
-        let keep_list = atomic_update_keep_list(true);
+    fn atomic_update_keep_list_includes_bind_mount_and_bashrc_dropin() {
+        let keep_list = atomic_update_keep_list(true, true);
         for expected in [
+            "/etc/bashrc.d/nix.sh",
             "/etc/nix/**",
             "/etc/profile.d/nix.sh",
             "/etc/systemd/system/ensure-symlinked-units-resolve.service",
@@ -567,8 +591,9 @@ mod tests {
     }
 
     #[test]
-    fn atomic_update_keep_list_omits_bind_mount_units_when_unused() {
-        let keep_list = atomic_update_keep_list(false);
+    fn atomic_update_keep_list_omits_bind_mount_and_bashrc_dropin_when_unused() {
+        let keep_list = atomic_update_keep_list(false, false);
+        assert!(!keep_list.lines().any(|line| line == "/etc/bashrc.d/nix.sh"));
         assert!(
             !keep_list
                 .lines()
@@ -583,6 +608,45 @@ mod tests {
             keep_list
                 .lines()
                 .any(|line| line == "/etc/systemd/system/nix-daemon.service")
+        );
+    }
+
+    #[test]
+    fn shell_profile_locations_use_bashrc_d_when_available() {
+        let with_dropin = steamos_shell_profile_locations(true);
+        assert!(
+            with_dropin
+                .bash
+                .contains(&PathBuf::from("/etc/bashrc.d/nix.sh"))
+        );
+        assert!(
+            with_dropin
+                .bash
+                .contains(&PathBuf::from("/etc/profile.d/nix.sh"))
+        );
+        assert!(
+            !with_dropin
+                .bash
+                .contains(&PathBuf::from("/etc/bash.bashrc"))
+        );
+        assert!(!with_dropin.bash.contains(&PathBuf::from("/etc/bashrc")));
+        assert!(
+            !with_dropin
+                .fish
+                .vendor_confd_prefixes
+                .contains(&PathBuf::from("/usr/share/fish/"))
+        );
+
+        let without_dropin = steamos_shell_profile_locations(false);
+        assert!(
+            without_dropin
+                .bash
+                .contains(&PathBuf::from("/etc/bash.bashrc"))
+        );
+        assert!(
+            !without_dropin
+                .bash
+                .contains(&PathBuf::from("/etc/bashrc.d/nix.sh"))
         );
     }
 
