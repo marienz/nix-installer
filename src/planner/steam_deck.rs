@@ -121,17 +121,19 @@ use crate::{
 
 use super::ShellProfileLocations;
 
+const STEAMOS_OFFLOAD_NIX_DIR: &str = "/home/.steamos/offload/nix";
+
 /// A planner for the Valve Steam Deck running SteamOS
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Parser))]
 pub struct SteamDeck {
-    /// Where `/nix` will be bind mounted to. Deprecated in SteamOS build ID 20230522.1000 or later
+    /// Where `/nix` will be bind mounted to when SteamOS does not provide a built-in `nix.mount` unit.
     #[cfg_attr(
         feature = "cli",
         clap(
             long,
             env = "NIX_INSTALLER_STEAM_DECK_PERSISTENCE",
-            default_value = "/home/nix"
+            default_value = STEAMOS_OFFLOAD_NIX_DIR
         )
     )]
     persistence: PathBuf,
@@ -143,7 +145,7 @@ pub struct SteamDeck {
 impl Planner for SteamDeck {
     fn try_default() -> Result<Self, PlannerError> {
         Ok(Self {
-            persistence: PathBuf::from("/home/nix"),
+            persistence: PathBuf::from(STEAMOS_OFFLOAD_NIX_DIR),
             settings: CommonSettings::try_default()?,
         })
     }
@@ -474,4 +476,56 @@ fn systemctl_status(unit: &str) -> Result<Output, PlannerError> {
         .output()
         .map_err(|e| PlannerError::Command(format!("{:?}", command), e))?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn persistence_option_defaults_to_steamos_offload() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let mut command = SteamDeck::command().mut_arg("persistence", |arg| arg.env(None::<&str>));
+        for (args, expected) in [
+            (&["steam-deck"][..], PathBuf::from(STEAMOS_OFFLOAD_NIX_DIR)),
+            (
+                &["steam-deck", "--persistence", "/custom/nix"],
+                PathBuf::from("/custom/nix"),
+            ),
+        ] {
+            let matches = command.clone().get_matches_from(args);
+            assert_eq!(
+                SteamDeck::from_arg_matches(&matches).unwrap().persistence,
+                expected
+            );
+        }
+
+        let help = command.render_long_help().to_string();
+        assert!(help.contains(&format!("[default: {STEAMOS_OFFLOAD_NIX_DIR}]")));
+    }
+
+    #[test]
+    fn persistence_receipt_serde_compatibility() {
+        let default_planner = SteamDeck::try_default().unwrap();
+        assert_eq!(
+            default_planner.persistence,
+            PathBuf::from(STEAMOS_OFFLOAD_NIX_DIR)
+        );
+        assert!(default_planner.configured_settings().unwrap().is_empty());
+
+        let mut json = serde_json::to_value(&default_planner).unwrap();
+        assert_eq!(json["persistence"], STEAMOS_OFFLOAD_NIX_DIR);
+
+        let roundtrip: SteamDeck = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            roundtrip.persistence,
+            PathBuf::from(STEAMOS_OFFLOAD_NIX_DIR)
+        );
+
+        json["persistence"] = serde_json::Value::String("/home/nix".to_string());
+        let legacy: SteamDeck = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.persistence, PathBuf::from("/home/nix"));
+    }
 }
