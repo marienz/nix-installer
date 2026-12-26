@@ -123,6 +123,65 @@ use super::ShellProfileLocations;
 
 const STEAMOS_OFFLOAD_NIX_DIR: &str = "/home/.steamos/offload/nix";
 
+fn nix_directory_unit() -> String {
+    "\
+        [Unit]\n\
+        Description=Create a `/nix` directory to be used for bind mounting\n\
+        ConditionPathIsDirectory=!/nix\n\
+        PropagatesStopTo=nix-daemon.service\n\
+        PropagatesStopTo=nix.mount\n\
+        DefaultDependencies=no\n\
+        After=local-fs-pre.target\n\
+        After=grub-recordfail.service\n\
+        After=steamos-finish-oobe-migration.service\n\
+        \n\
+        [Service]\n\
+        Type=oneshot\n\
+        ExecStart=steamos-readonly disable\n\
+        ExecStart=mkdir -vp /nix\n\
+        ExecStart=chmod -v 0755 /nix\n\
+        ExecStart=chown -v root /nix\n\
+        ExecStart=chgrp -v root /nix\n\
+        ExecStart=steamos-readonly enable\n\
+        RemainAfterExit=true\n\
+    "
+    .to_string()
+}
+
+fn nix_mount_unit(persistence: &Path) -> String {
+    let persistence_parent = persistence
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+
+    format!(
+        "\
+        [Unit]\n\
+        Description=Mount `{persistence}` on `/nix`\n\
+        PropagatesStopTo=nix-daemon.service\n\
+        After=nix-directory.service\n\
+        Requires=nix-directory.service\n\
+        RequiresMountsFor={persistence_parent}\n\
+        ConditionPathIsDirectory=/nix\n\
+        DefaultDependencies=no\n\
+        \n\
+        [Mount]\n\
+        What={persistence}\n\
+        Where=/nix\n\
+        Type=none\n\
+        DirectoryMode=0755\n\
+        Options=bind\n\
+        \n\
+        [Install]\n\
+        WantedBy=local-fs.target\n\
+        RequiredBy=nix-daemon.service\n\
+        RequiredBy=nix-daemon.socket\n\
+    ",
+        persistence = persistence.display(),
+        persistence_parent = persistence_parent.display(),
+    )
+}
+
 /// A planner for the Valve Steam Deck running SteamOS
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Parser))]
@@ -183,70 +242,23 @@ impl Planner for SteamDeck {
                     .boxed(),
             );
 
-            let nix_directory_buf = "\
-                [Unit]\n\
-                Description=Create a `/nix` directory to be used for bind mounting\n\
-                PropagatesStopTo=nix-daemon.service\n\
-                PropagatesStopTo=nix.mount\n\
-                DefaultDependencies=no\n\
-                After=grub-recordfail.service\n\
-                After=steamos-finish-oobe-migration.service\n\
-                \n\
-                [Service]\n\
-                Type=oneshot\n\
-                ExecStart=steamos-readonly disable\n\
-                ExecStart=mkdir -vp /nix\n\
-                ExecStart=chmod -v 0755 /nix\n\
-                ExecStart=chown -v root /nix\n\
-                ExecStart=chgrp -v root /nix\n\
-                ExecStart=steamos-readonly enable\n\
-                ExecStop=steamos-readonly disable\n\
-                ExecStop=rmdir /nix\n\
-                ExecStop=steamos-readonly enable\n\
-                RemainAfterExit=true\n\
-            "
-            .to_string();
             let nix_directory_unit = CreateFile::plan(
                 "/etc/systemd/system/nix-directory.service",
                 None,
                 None,
                 0o0644,
-                nix_directory_buf,
+                nix_directory_unit(),
                 false,
             )
             .map_err(PlannerError::Action)?;
             actions.push(nix_directory_unit.boxed());
 
-            let create_bind_mount_buf = format!(
-                "\
-                [Unit]\n\
-                Description=Mount `{persistence}` on `/nix`\n\
-                PropagatesStopTo=nix-daemon.service\n\
-                PropagatesStopTo=nix-directory.service\n\
-                After=nix-directory.service\n\
-                Requires=nix-directory.service\n\
-                ConditionPathIsDirectory=/nix\n\
-                DefaultDependencies=no\n\
-                \n\
-                [Mount]\n\
-                What={persistence}\n\
-                Where=/nix\n\
-                Type=none\n\
-                DirectoryMode=0755\n\
-                Options=bind\n\
-                \n\
-                [Install]\n\
-                RequiredBy=nix-daemon.service\n\
-                RequiredBy=nix-daemon.socket\n
-            ",
-                persistence = persistence.display(),
-            );
             let create_bind_mount_unit = CreateFile::plan(
                 "/etc/systemd/system/nix.mount",
                 None,
                 None,
                 0o0644,
-                create_bind_mount_buf,
+                nix_mount_unit(persistence),
                 false,
             )
             .map_err(PlannerError::Action)?;
@@ -329,10 +341,15 @@ impl Planner for SteamDeck {
 
         if requires_nix_bind_mount {
             actions.push(
-                StartSystemdUnit::plan("nix.mount", false)
+                SystemctlDaemonReload::plan()
                     .map_err(PlannerError::Action)?
                     .boxed(),
-            )
+            );
+            actions.push(
+                StartSystemdUnit::plan("nix.mount", true)
+                    .map_err(PlannerError::Action)?
+                    .boxed(),
+            );
         }
 
         actions.append(&mut vec![
@@ -481,6 +498,26 @@ fn systemctl_status(unit: &str) -> Result<Output, PlannerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nix_directory_unit_guards_creation_and_has_no_exec_stop() {
+        let unit = nix_directory_unit();
+        assert!(unit.contains("ConditionPathIsDirectory=!/nix\n"));
+        assert!(unit.contains("ExecStart=steamos-readonly disable\n"));
+        assert!(unit.contains("ExecStart=steamos-readonly enable\n"));
+        assert!(!unit.contains("ExecStop="));
+        assert!(!unit.contains("rmdir /nix"));
+    }
+
+    #[test]
+    fn nix_mount_unit_orders_after_persistence_mount_and_local_fs() {
+        let unit = nix_mount_unit(Path::new("/home/.steamos/offload/nix"));
+        assert!(unit.contains("RequiresMountsFor=/home/.steamos/offload\n"));
+        assert!(unit.contains("What=/home/.steamos/offload/nix\n"));
+        assert!(unit.contains("Where=/nix\n"));
+        assert!(unit.contains("WantedBy=local-fs.target\n"));
+        assert!(!unit.contains("PropagatesStopTo=nix-directory.service"));
+    }
 
     #[cfg(feature = "cli")]
     #[test]
