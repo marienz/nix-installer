@@ -108,7 +108,10 @@ use crate::{
     BuiltinPlanner,
     action::{
         Action, StatefulAction,
-        base::{CreateDirectory, CreateFile, RemoveDirectory},
+        base::{
+            CreateDirectory, CreateFile, CreateOrInsertIntoFile, RemoveDirectory,
+            create_or_insert_into_file,
+        },
         common::{ConfigureNix, ConfigureUpstreamInitService, CreateUsersAndGroups, ProvisionNix},
         linux::{
             EnsureSteamosNixDirectory, RevertCleanSteamosNixOffload, StartSystemdUnit,
@@ -397,7 +400,7 @@ impl Planner for SteamDeck {
             );
         }
 
-        actions.append(&mut vec![
+        actions.extend([
             ProvisionNix::plan(&self.settings.clone())
                 .map_err(PlannerError::Action)?
                 .boxed(),
@@ -407,6 +410,29 @@ impl Planner for SteamDeck {
             ConfigureNix::plan(shell_profile_locations, &self.settings)
                 .map_err(PlannerError::Action)?
                 .boxed(),
+        ]);
+
+        if self.settings.modify_profile {
+            // SteamOS is Arch-based, where /etc/bash.bashrc exits early for
+            // non-interactive shells (`[[ $- != *i* ]] && return`). Setting
+            // BASH_ENV in /etc/environment (which SteamOS preserves across
+            // atomic updates) ensures non-interactive non-login shells such as
+            // `ssh host 'nix ...'` also load the Nix profile.
+            actions.push(
+                CreateOrInsertIntoFile::plan(
+                    "/etc/environment",
+                    None,
+                    None,
+                    0o644,
+                    "\n# Nix\nBASH_ENV=/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh\n# End Nix\n".to_string(),
+                    create_or_insert_into_file::Position::End,
+                )
+                .map_err(PlannerError::Action)?
+                .boxed(),
+            );
+        }
+
+        actions.extend([
             CreateDirectory::plan("/etc/tmpfiles.d", None, None, 0o0755, false)
                 .map_err(PlannerError::Action)?
                 .boxed(),
